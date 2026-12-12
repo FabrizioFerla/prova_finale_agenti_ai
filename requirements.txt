@@ -1,2 +1,4 @@
 langchain-community
+llama_index.core
 docling
+tiktoken

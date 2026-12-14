@@ -1,22 +1,29 @@
 # IMPORT
+import chromadb
 from pathlib import Path
+from typing import Optional
 from pydantic import BaseModel
+from typing import Literal
+from itertools import groupby
 from docling.document_converter import DocumentConverter
 from docling_core.types.doc import TableItem, TextItem, DocItemLabel
+from llama_index.core import VectorStoreIndex, StorageContext, Settings
+from llama_index.core.schema import TextNode
 from llama_index.core.node_parser import SentenceSplitter
-from itertools import groupby
-import tiktoken
-from llama_index.core import Document
-from llama_index.core.schema import BaseNode
+from llama_index.embeddings.huggingface import HuggingFaceEmbedding
+from llama_index.vector_stores.chroma import ChromaVectorStore
 
 #COSTANTI
 BASE_FOLDER = Path(__file__).resolve().parent
 DOCUMENTS = BASE_FOLDER / "documents"
-
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+CHROMA_DIR = "storage/chroma"
+DOCSTORE_DIR = "storage/docstore"
+COLLECTION = "collection"
 
 #CONVERTER
 converter = DocumentConverter()
-encoder = tiktoken.encoding_for_model("gpt-4o")
+client = chromadb.PersistentClient(path=CHROMA_DIR)
 
 
 #MODELS
@@ -36,6 +43,14 @@ class TextModel(BaseModel):
     label: DocItemLabel
     page: int | None = None
     section: str | None = None
+
+class Metadata(BaseModel):
+    source: str
+    section: str
+    type: Literal["text", "table"]
+    page_start: int | None = None
+    page_end: int | None = None
+    table_id: Optional[str] = None
 
 #RECUPER DOCUMENTI
 
@@ -89,26 +104,32 @@ def parsing_pdf(file_path: Path)-> tuple[list[TableModel], list[TextModel]]:
 
     return tables, texts
 
-## CHUNKING
-def chunking_texts(texts: list[TextModel], chunk_size: int = 256, chunk_overlap: int = 30) -> list[BaseNode]:
+## PREPARING NODE
+def text_to_nodes(texts: list[TextModel], chunk_size: int = 256, chunk_overlap: int = 30) -> list[TextNode]:
     """
     Funzione che a partire da una lista di testi li chunkizza in base alla dimensione del chunk
     """
-    chunks = []
+    nodes = []
     for (section, source), group in groupby(texts, key=lambda x: (x.section, x.source)):
         items = [g for g in group if g.label != DocItemLabel.SECTION_HEADER.value]
 
         if not items:
             continue
         pages = [item.page for item in items if item.page is not None]
-        chunks.append(Document(
+
+        metadata = Metadata(
+            source=source,
+            section=section,
+            type="text",
+            page_start=min(pages) if pages else None,
+            page_end=max(pages) if pages else None
+        )
+
+
+        nodes.append(TextNode(
             text="\n\n".join([item.text for item in items]),
-            metadata={
-                "source": source,
-                "section": section,
-                "type": "text",
-                "pages": pages
-            }
+            metadata = metadata.model_dump(exclude_none= True),
+            excluded_embed_metadata_keys=["type","pages", "page_start", "page_end"]
         ))
 
     splitter = SentenceSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
@@ -116,16 +137,56 @@ def chunking_texts(texts: list[TextModel], chunk_size: int = 256, chunk_overlap:
     return text_nodes
 
 
-files = list_pdfs(DOCUMENTS)
-table, doc1 = parsing_pdf(files[0])
+def table_to_nodes(tables: list[TableModel]) -> list[TextNode]:
+    """
+    Funzione che a partire da una lista di tabelle le chunkizza in base alla dimensione del chunk
+    """
+    nodes = []
+    for table in tables:
+        metadata = Metadata(
+            source=table.source,
+            section=table.section,
+            type="table",
+            page_start=table.page,
+            page_end=table.page,
+            table_id=table.id
+        )
 
-texts = doc1
+        nodes.append(TextNode(
+            text=table.markdown,
+            metadata=metadata.model_dump(exclude_none=True),
+            excluded_embed_metadata_keys=["type", "pages", "page_start", "page_end"]
+        ))
 
-chunks = chunking_texts(texts)
+    return nodes
 
+def prepare_nodes() -> list[TextNode]:
+    """
+    Funzione che a partire dai file PDF estrae i testi e le tabelle e li chunkizza in base alla dimensione del chunk
+    """
+    tables, texts = [], []
+    list_pdfs = list_pdfs(DOCUMENTS)
 
-for chunk in chunks:
-    print(f"Chunk: {chunk}\n")
+    for pdf in list_pdfs:
+        pdf_tables, pdf_texts = parsing_pdf(pdf)
+        tables.extend(pdf_tables)
+        texts.extend(pdf_texts)
+
+    text_nodes = text_to_nodes(texts)
+    table_nodes = table_to_nodes(tables)
+
+    return text_nodes + table_nodes
+
+def build_index(nodes: list[TextNode]) -> VectorStoreIndex:
+    """
+    Funzione che a partire dai nodi costruisce l'indice e lo salva su disco
+    """
+    Settings.embed_model = HuggingFaceEmbedding(model_name=EMBEDDING_MODEL)
+    collection = client.get_or_create_collection(name=COLLECTION)
+    vector_store = ChromaVectorStore(collection=collection)
+    storage_context = StorageContext.from_defaults(vector_store=vector_store)
+    index = VectorStoreIndex(nodes=nodes, storage_context=storage_context)
+    return index
 
 #AGENTS
 

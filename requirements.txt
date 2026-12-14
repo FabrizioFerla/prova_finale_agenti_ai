@@ -1,4 +1,8 @@
 langchain-community
 llama_index.core
+llama_index.vector_stores.chroma
 docling
 tiktoken
+sentence_transformers
+chromadb
+llama-index-embeddings-huggingface

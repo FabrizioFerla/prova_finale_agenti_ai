@@ -16,7 +16,7 @@ from llama_index.vector_stores.chroma import ChromaVectorStore
 #COSTANTI
 BASE_FOLDER = Path(__file__).resolve().parent
 DOCUMENTS = BASE_FOLDER / "documents"
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+EMBEDDING_MODEL = "intfloat/multilingual-e5-base"
 CHROMA_DIR = "storage/chroma"
 DOCSTORE_DIR = "storage/docstore"
 COLLECTION = "collection"
@@ -36,7 +36,6 @@ class TableModel(BaseModel):
     page: int | None = None
     section: str | None = None
 
-
 class TextModel(BaseModel):
     text: str
     source: str
@@ -46,7 +45,7 @@ class TextModel(BaseModel):
 
 class Metadata(BaseModel):
     source: str
-    section: str
+    section: str | None = None
     type: Literal["text", "table"]
     page_start: int | None = None
     page_end: int | None = None
@@ -85,7 +84,7 @@ def parsing_pdf(file_path: Path)-> tuple[list[TableModel], list[TextModel]]:
             tables.append(TableModel(
                 id = f"{file_path.stem}_page_{page}_table_{len(tables)}",
                 rows=df.to_dict(orient="records"),
-                markdown=df.to_markdown(index=False),
+                markdown=df.to_markdown(index=False, disable_numparse=True),
                 source = file_path.name,
                 page = page,
                 section = section
@@ -133,7 +132,7 @@ def text_to_nodes(texts: list[TextModel], chunk_size: int = 256, chunk_overlap: 
         ))
 
     splitter = SentenceSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
-    text_nodes = splitter.get_nodes_from_documents(chunks)
+    text_nodes = splitter.get_nodes_from_documents(nodes)
     return text_nodes
 
 
@@ -165,9 +164,9 @@ def prepare_nodes() -> list[TextNode]:
     Funzione che a partire dai file PDF estrae i testi e le tabelle e li chunkizza in base alla dimensione del chunk
     """
     tables, texts = [], []
-    list_pdfs = list_pdfs(DOCUMENTS)
+    pdfs = list_pdfs(DOCUMENTS)
 
-    for pdf in list_pdfs:
+    for pdf in pdfs:
         pdf_tables, pdf_texts = parsing_pdf(pdf)
         tables.extend(pdf_tables)
         texts.extend(pdf_texts)
@@ -178,14 +177,21 @@ def prepare_nodes() -> list[TextNode]:
     return text_nodes + table_nodes
 
 def build_index(nodes: list[TextNode]) -> VectorStoreIndex:
-    """
-    Funzione che a partire dai nodi costruisce l'indice e lo salva su disco
-    """
+    """Calcola gli embedding, salva i vettori in Chroma e i nodi nel docstore (per BM25)."""
     Settings.embed_model = HuggingFaceEmbedding(model_name=EMBEDDING_MODEL)
-    collection = client.get_or_create_collection(name=COLLECTION)
-    vector_store = ChromaVectorStore(collection=collection)
+
+    try:
+        client.delete_collection(COLLECTION)
+    except Exception:
+        pass
+    collection = client.create_collection(COLLECTION)
+
+    vector_store = ChromaVectorStore(chroma_collection=collection)
     storage_context = StorageContext.from_defaults(vector_store=vector_store)
     index = VectorStoreIndex(nodes=nodes, storage_context=storage_context)
+
+    storage_context.docstore.add_documents(nodes)
+    storage_context.persist(persist_dir=str(DOCSTORE_DIR))
     return index
 
 #AGENTS

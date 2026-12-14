@@ -25,8 +25,8 @@ L'intero progetto è diviso in due fasi:
 
 
 ## Fase Offline
-![offline](./image.png)
 
+![image](image.png)
 
 
 ## Fase Online

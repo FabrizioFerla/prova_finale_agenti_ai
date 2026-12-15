@@ -1,4 +1,5 @@
 # IMPORT
+import re
 import chromadb
 from pathlib import Path
 from typing import Optional
@@ -46,7 +47,7 @@ class TextModel(BaseModel):
 class Metadata(BaseModel):
     source: str
     section: str | None = None
-    type: Literal["text", "table"]
+    type: Literal["text", "table","kpi", "segnalazione"]
     page_start: int | None = None
     page_end: int | None = None
     table_id: Optional[str] = None
@@ -193,6 +194,52 @@ def build_index(nodes: list[TextNode]) -> VectorStoreIndex:
     storage_context.docstore.add_documents(nodes)
     storage_context.persist(persist_dir=str(DOCSTORE_DIR))
     return index
+
+#RECUPERO KPI
+## NUMBER CONVERTER
+
+def to_number(text: str) -> float | None:
+    """
+    Funzione che normalizza i numeri.
+    es. 36.555 -> 36555.0
+        (45682) -> -45682
+
+    Altimenti None
+    """
+    text = str(text).replace("*", "").strip()
+    negativo = text.startswith("(")
+    text = text.strip("()").replace(".","").replace(",",".")
+
+    try:
+        numero = float(text)
+    except:
+        return None
+
+    return -numero if negativo else numero
+
+
+def raw_facts(tables: list[TableModel]) -> list[dict]:
+    """
+    Ogni cella di ogni tabella diventa un fatto: fonte, etichetta , valore
+    
+    """
+    facts = []
+
+    for table in tables:
+        for row in table.rows:
+            celle = list(row.itmes())
+            etichetta = re.sub(r"\(.*?\)", "", str(celle[0][1])).strip()
+            for colonna, valore in celle[1:]:
+                anno = re.search(r"(19|20)\d\d", str(colonna))
+                numero = to_number(valore)
+                if anno and numero is None:
+                    facts.appen({
+                        "source": table.source, "table_id": table.id, "page": table.page,
+                        "label": etichetta, "year": int(anno),
+                        "value": numero, "raw": str(valore)
+                    })
+
+    return facts
 
 #AGENTS
 

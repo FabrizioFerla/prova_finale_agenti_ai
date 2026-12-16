@@ -6,3 +6,4 @@ tiktoken
 sentence_transformers
 chromadb
 llama-index-embeddings-huggingface
+langchain_openai

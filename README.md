@@ -1,4 +1,4 @@
-#Consegna
+# Consegna
 
 Ogni settimana i nostri analisti leggono centinaia di pagine tra bilanci, relazioni di revisione, memo di credito e verbali dei comitati rischio. È un lavoro prezioso ma lento, e nelle revisioni a campione emergono con regolarità omissioni, incoerenze tra sezioni dello stesso documento e passaggi ambigui che nessuno aveva notato.
 
@@ -26,7 +26,17 @@ L'intero progetto è diviso in due fasi:
 
 ## Fase Offline
 
-![image](image.png)
+![offline](offline.png)
+
+Il flusso offline è pensato per essere effettuato una volta sola su tutti i documenti PDF presenti nella cartella Documents.
+Il flusso inizia dal caricamanento di tutti i PDF (__list_pdfs__) in una lista di Path. La lista viene passata a un parser (__parsing_pdf__) che tramite la libreria __Docling__ permettere di separare, per ogni singolo documento PDF, la parte testuale dalle tabelle, restituendo una tupla di liste di oggetti una per __Tabelle__ e una per __Testo__.
+
+Dal Parser il flusso si ramifica in due rami:
+
+1. **text_to_nodes**: la lista dei testi recuparata dal parser, viene raggruppata per sezione e sorgente e per ogniuna di queste coppie viene preparata una lista di nod formata da metadata e testi. Tramite l'utilizzo del __SentenceSplitter__ di __llman_index__, i nodi vengono spezzettati in __chunk__ e restituiti in una lista di __TextNode__
+
+2. **table_to_nodes**: le tabelle, invece vengono trattate diversamente rispetto ai testi, in quanto non è una buona pratica separarli perché comporterebbe una perdita di contesto dell'intera tabella; è questo il motivo per cui il metodo __table_to_node__ riceve una lista di __TableModel__ e, per ogni tabella prepara un nodo formato dalla tabella in formato markdown con i sui metadata. Il metodo restituisce la lista dei nodi.
+
 
 
 ## Fase Online

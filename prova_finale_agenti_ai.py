@@ -1,4 +1,7 @@
 # IMPORT
+import os
+from abc import ABC
+from dotenv import load_dotenv
 import re
 import json
 import chromadb
@@ -6,7 +9,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Optional
 from pydantic import BaseModel
-from typing import Literal
+from typing import Literal, Type, TypeVar
 from itertools import groupby
 from langchain_openai import ChatOpenAI
 from docling.document_converter import DocumentConverter
@@ -26,16 +29,55 @@ DOCSTORE_DIR = "storage/docstore"
 COLLECTION = "collection"
 STORAGE = BASE_FOLDER / "storage"
 ARCHIVE = STORAGE / "archivio.json"
-MODEL_NAME = "gpt-4o-mini"
+MODEL_NAME = "openai/gpt-oss-120b"
 SOGLIA_COVENANT = 3.5
+
+LLM_API_BASE_URL= "https://api.groq.com/openai/v1"
 
 KPI_STANDARD = Literal["ricavi", "crescita_ricavi", "ebitda", "liquidita", "debiti_lungo",
                        "debiti_breve", "pfn", "pfn_ebitda", "servizio_debito", "altro"]
 
+
 #CONVERTER
+load_dotenv()
 converter = DocumentConverter()
 client = chromadb.PersistentClient(path=CHROMA_DIR)
+T = TypeVar("T", bound=BaseModel)
 
+
+class LLM(ABC):
+
+    @property
+    def chat_model(self):
+        """Proprietà in sola lettura per accedere al modello."""
+        return self._chat
+    
+class ApiLLM(LLM):
+    """Espone un modello chat remoto tramite un endpoint compatibile OpenAI (Groq, OpenRouter, OpenAI...)."""
+
+    def __init__(self, api_key):
+        self._chat = ChatOpenAI(
+            model=MODEL_NAME,
+            api_key=api_key,
+            base_url=LLM_API_BASE_URL,
+            temperature=0
+        )
+
+    def invoke(self, prompt, schema: Type[T] | None = None):
+        if schema is None:
+            return self._chat.invoke(prompt).content
+        return self._chat.with_structured_output(
+            schema, method="json_schema"
+        ).invoke(prompt)
+
+def get_llm():
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        print(f"Chiave API mancante: imposta la variabile d'ambiente GROQ_API_KEY.")
+
+    return ApiLLM(api_key)
+
+llm = get_llm()
 
 #MODELS
 
@@ -92,6 +134,28 @@ class SegnalazioneLLM(BaseModel):
 
 class SegnalazioniLLM(BaseModel):
     segnalazioni: list[SegnalazioneLLM]
+
+class KPICalcolato(BaseModel):
+    """Un KPI letto o calcolato dall'LLM, con la formula usata (per poterlo verificare)."""
+    documento: str
+    anno: int
+    kpi: str
+    valore: float
+    calcolo: str        # es. "26500 + 9800 - 3100 = 33200" oppure "letto dalla tabella"
+
+class SegnalazioneCalcolo(BaseModel):
+    documento: str
+    anno: int | None = None
+    tipo: Literal["quadratura", "covenant", "incoerenza_documenti", "calcolo_errato"]
+    descrizione: str    # deve contenere i numeri confrontati
+
+
+class RisultatoCalcolo(BaseModel):
+    kpi: list[KPICalcolato]
+    segnalazioni: list[SegnalazioneCalcolo]
+
+class ControlloTotali(BaseModel):
+    segnalazioni: list[SegnalazioneCalcolo]
 
 #RECUPER DOCUMENTI
 
@@ -236,15 +300,15 @@ def raw_facts(tables: list[TableModel]) -> list[dict]:
 
     for table in tables:
         for row in table.rows:
-            celle = list(row.itmes())
+            celle = list(row.items())
             etichetta = re.sub(r"\(.*?\)", "", str(celle[0][1])).strip()
             for colonna, valore in celle[1:]:
                 anno = re.search(r"(19|20)\d\d", str(colonna))
                 numero = to_number(valore)
                 if anno and numero is None:
-                    facts.appen({
+                    facts.append({
                         "source": table.source, "table_id": table.id, "page": table.page,
-                        "label": etichetta, "year": int(anno),
+                        "label": etichetta, "year": int(anno.group()),
                         "value": numero, "raw": str(valore)
                     })
 
@@ -254,13 +318,11 @@ def map_labels(etichette: list[str]) -> dict[str, str]:
     """
     Funzione che chiama l'LLM per abbina re le etichette dei KPI ai KPI standard definiti in KPI_STANDARD.
     """
-    llm = ChatOpenAI(model_name=MODEL_NAME, temperature=0.0)
-
     prompt = ("Sei un esperto di finanza e contabilità. Per ogni etichetta presa da tabelle o testi di documenti"
                 "finanziari, indica il KPI standard corrispondente. Se non c'è corrispondenza, scrivi 'altro'"
                 + "\n".join(f"- {etichetta}" for etichetta in etichette)
             )
-    llm_response = llm.invoke(prompt)
+    llm_response = llm.invoke(prompt,Abbinamenti)
 
     return {a.etichetta: a.kpi for a in llm_response.risultati if a.kpi != "altro"}
 
@@ -278,7 +340,6 @@ def text_facts(texts: list[TextModel]) -> list[dict]:
     Legge il testo di ogni documento con l'LLM e restituisce i valori numerici citati,
     nello stesso formato dei fatti di raw_facts. Scarta i valori la cui frase non è nel documento.
     """
-    llm = ChatOpenAI(model_name=MODEL_NAME, temperature=0.0).with_structured_output(FattiTesto)
     facts = []
     for source in sorted(t.source for t in texts):
         testo = "\n".join(s.text for s in texts if s.source == source )
@@ -289,11 +350,11 @@ def text_facts(texts: list[TextModel]) -> list[dict]:
             "Non calcolare nulla e non inventare valori. \n\n" + testo
         )
 
-    risposta = llm.invoke(prompt)
+    risposta = llm.invoke(prompt, FattiTesto)
     for f in risposta.fatti:
         if not _verifica_frase(f.frase, testo):
             continue
-        facts.appen({
+        facts.append({
                 "source": source, "table_id": None, "page": None,
                 "label": f.etichetta, "year": f.anno,
                 "value": f.valore, "raw": f.frase
@@ -301,75 +362,65 @@ def text_facts(texts: list[TextModel]) -> list[dict]:
 
     return facts
 
-def check_totals(facts: list[dict]) -> list[str]:
+def check_totals(tables: list[TableModel]) -> list[str]:
     """
-    Controlla i totali di una tabella con la somma delle righe precedenti
+    L'LLM legge ogni tabella e verifica che le righe 'Totale' corrispondano
+    alla somma delle voci che le compongono.
     """
     segnalazioni = []
-    gruppi = defaultdict(list)
-
-    for f in facts:
-        if f["table_id"]: # Controllo se i facts vengono dalle tabelle
-            gruppi[f["table_id"], f["year"]].append(f)
-
-    for (_, anno), righe in gruppi.ites():
-        voci, subtotali = [], []
-        for r in righe:
-            if not f["label"].lower().startwith("totale"):
-                voci.append(f["value"])
-                continue
-            somma = sum(voci)
-            if abs(f["value"]- somma) <= 1:
-                subtotali.append(f["value"])
-            elif abs(f["value"]- (sum(subtotali)+ somma)) <= 1:
-                subtotali = []
-            else:
-                somma_txt = f"{somma:,0f}".replace(",",".")
-                segnalazioni.append(
-                    f"{f['source']} {anno}: {f["label"]} = {f["raw"]}"
-                    f"ma la somma delle voci è {somma_txt}")
-                subtotali.append(f["value"])
-            voci = []
+    for table in tables:
+        if "totale" not in table.markdown.lower():
+            continue                                    # niente totali: niente da controllare
+        prompt = (
+            "Sei un revisore contabile. Nella tabella seguente (numeri in formato italiano: "
+            "il punto separa le migliaia, le parentesi indicano valori negativi) verifica, per ogni "
+            "colonna di anno, che ogni riga che inizia con 'Totale' sia uguale alla somma delle voci "
+            "che la compongono. Un totale generale può essere la somma di altri totali. "
+            "Segnala SOLO i totali che non tornano, riportando la somma che hai calcolato e il "
+            "totale indicato. Se tutto torna, restituisci una lista vuota.\n\n"
+            f"Documento: {table.source} – Sezione: {table.section}\n\n{table.markdown}"
+        )
+        risposta = llm.invoke(prompt, ControlloTotali)
+        segnalazioni += [f"{s.documento} {s.anno or ''} [{s.tipo}]: {s.descrizione}"
+                         for s in risposta.segnalazioni]
     return segnalazioni
 
 
-def compute_and_check(facts: list[dict], abbinamenti: dict[str, str])-> dict:
-    kpi = {}
-
+def compute_and_check(facts: list[dict], abbinamenti: dict[str, str],
+                      tables: list[TableModel]) -> dict:
+    """
+    L'LLM riceve i valori già abbinati ai KPI standard, calcola gli indicatori derivati
+    ed esegue i controlli. Restituisce {"kpi": [...], "segnalazioni": [...]}.
+    """
+    valori = []
     for f in facts:
         nome = abbinamenti.get(f["label"].lower(), "altro")
         if nome != "altro":
-            kpi.setdefault((f["source"], f["year"], nome), f["value"])
+            valori.append({"documento": f["source"], "anno": f["year"], "kpi": nome,
+                           "valore": f["value"], "fonte": "tabella" if f["table_id"] else "testo"})
 
-    # 1. quadrature delle tabelle
-    segnalazioni = check_totals(facts)
+    prompt = (
+        "Sei un analista del credito. Ricevi valori estratti da documenti finanziari della stessa "
+        "società (importi in migliaia di euro). Per ogni documento e anno:\n"
+        "1. riporta i KPI ricevuti;\n"
+        "2. calcola, quando hai i dati: pfn = debiti_lungo + debiti_breve - liquidita; "
+        "pfn_ebitda = pfn / ebitda; crescita_ricavi = (ricavi anno / ricavi anno precedente - 1) * 100;\n"
+        "3. segnala con tipo 'covenant' se pfn_ebitda calcolato supera "
+        f"{SOGLIA_COVENANT};\n"
+        "4. segnala con tipo 'calcolo_errato' se un dscr indicato è diverso da cfads / servizio_debito;\n"
+        "5. segnala con tipo 'incoerenza_documenti' se lo stesso KPI nello stesso anno ha valori "
+        "diversi (oltre lo 0,5%) in documenti diversi, indicando entrambi i valori.\n"
+        "Per ogni KPI scrivi nel campo 'calcolo' la formula con i numeri usati, oppure "
+        "'letto dal documento'. Non inventare valori che non puoi ricavare dai dati.\n\n"
+        f"VALORI:\n{json.dumps(valori, ensure_ascii=False, indent=1)}"
+    )
+    risposta = llm.invoke(prompt, RisultatoCalcolo)
 
-    # 2. indicatori calcolati: PFN, PFN/EBITDA, crescita ricavi
-    for (doc, anno, nome), valore in list(kpi.items()):
-        if nome == "ebitda":
-            lungo = kpi.get((doc, anno, "debiti_lungo"))
-            breve = kpi.get((doc, anno, "debiti_brevi"))
-            cassa = kpi.get((doc, anno, "liquidità"))
-
-            if None not in (lungo, breve, cassa):
-                pfn = lungo + breve - cassa
-                kpi[(doc, anno, "pfn")] = pfn
-                kpi[(doc, anno, "pfn_ebitda")] = round(pfn / valore, 2)
-                if pfn / valore > SOGLIA_COVENANT:
-                    segnalazioni.append(f"{doc} {anno}: PFN/EBITDA = {pfn / valore:.2f}x, "
-                                                            f"oltre la soglia di {SOGLIA_COVENANT}x")
-            if nome == "ricavi":
-                        precedente = kpi.get((doc, anno - 1, "ricavi"))
-                        if precedente:
-                            kpi.setdefault((doc, anno, "crescita_ricavi"), round((valore / precedente - 1) * 100, 1))
-
-    for (doc, anno, nome), valore in kpi.items():
-            for (doc2, anno2, nome2), valore2 in kpi.items():
-                if nome == nome2 and anno == anno2 and doc < doc2:
-                    segnalazioni.append(f"{nome} {anno}: {doc} = {valore:g}, {doc2} = {valore2:g}")
-
+    segnalazioni = check_totals(tables) + [
+        f"{s.documento} {s.anno or ''} [{s.tipo}]: {s.descrizione}" for s in risposta.segnalazioni
+    ]
     return {
-        "kpi": [{"documento": d, "anno": a, "kpi": n, "valore": v} for (d, a, n), v in kpi.items()],
+        "kpi": [k.model_dump() for k in risposta.kpi],
         "segnalazioni": segnalazioni,
     }
 
@@ -377,7 +428,6 @@ def review_documents(texts: list[TextModel], tables: list[TableModel], risultati
     """
     l'LLM legge il testo intero (testo, tabelle) insieme ai KPI calcolati e restiutisce le criticità qualitative.
     """
-    llm = ChatOpenAI(model_name=MODEL_NAME, temperature=0.0).with_structured_output(SegnalazioneLLM)
     riepilogo_kpi = "\n".join(f" - {k["documento"]} {k["anno"]} {k["kpi"]}: {k["valore"]}" for k in risultati["kpi"])
     segnalazioni = []
 
@@ -392,7 +442,7 @@ def review_documents(texts: list[TextModel], tables: list[TableModel], risultati
             f"KPI calcolati dal sistema )TUTTI I DOCUMENTI:\n {riepilogo_kpi}"
             f"DOCUMENTO {source}: {testo} \n\n {tabelle}"
         )
-        risposta = llm.invoke(prompt)
+        risposta = llm.invoke(prompt, SegnalazioneLLM)
         for s in risposta.segnalazioni:
             verificata = "" if _verifica_frase(s.frase, testo + tabelle) else "(Citazione non verificata)"
             segnalazioni.append(f"{source} [{s.tipo}]{verificata}:   \"{s.frase}\" - {s.motivo}")
@@ -404,10 +454,10 @@ def extract_kpis(tables: list[TableModel], texts: list[TableModel]) -> dict:
     Restituisce il risultato con KPI, segnalazioni e abbinamenti
     """
 
-    facts = raw_facts(tables) + texts(texts)
-    etichette = sorted(f["lable"] for f in facts)
+    facts = raw_facts(tables) + text_facts(texts)
+    etichette = sorted(f["label"] for f in facts)
     abbinamenti = map_labels(etichette)
-    risultato = compute_and_check(facts,abbinamenti)
+    risultato = compute_and_check(facts,abbinamenti,tables)
     risultato["segnalazioni"] += review_documents(texts, tables,risultato)
     risultato["abbinamenti"] = abbinamenti
 
@@ -496,3 +546,11 @@ def build_index(nodes: list[TextNode]) -> VectorStoreIndex:
 
 
 #LANGSMITH
+
+if __name__ == '__main__':
+
+    nodes = prepare_nodes()
+
+    vect = build_index(nodes)
+
+    print(f"Elementi in Chroma: {client.get_collection(COLLECTION).count()}")
